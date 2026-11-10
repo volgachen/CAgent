@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import logging
+import re
 from copy import deepcopy
 from datetime import datetime, timezone
 
@@ -13,6 +14,7 @@ from .storage import Store, maybe_await
 from .tools import execute_tool_call
 
 logger = logging.getLogger(__name__)
+_PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
 __all__ = ["BaseAgent", "Image"]
 
@@ -351,16 +353,36 @@ class BaseAgent:
         return cls.TOOL_LIMIT_AT is not None and ctx.step_index >= cls.TOOL_LIMIT_AT
 
     @classmethod
+    def step_reminder_values(cls, ctx):
+        """Placeholders STEP_REMINDER may use, for the step that just ran.
+
+        The model reads the reminder on its next call, so "remaining" counts
+        the steps after this one that can still run tools (never below 0):
+        {step}                  model calls made so far in this turn
+        {remain_steps_to_limit} steps left before TOOL_LIMIT_AT stops tools
+                                (MAX_STEPS when TOOL_LIMIT_AT is not set)
+        {remain_steps_to_max}   steps left before MAX_STEPS ends the turn
+        """
+        to_max = max(ctx.max_steps - ctx.step_index - 1, 0)
+        limit = cls.TOOL_LIMIT_AT
+        to_limit = max(limit - ctx.step_index - 1, 0) if limit is not None else to_max
+        return {"step": ctx.step_index, "remain_steps_to_limit": to_limit, "remain_steps_to_max": to_max}
+
+    @classmethod
     def remind_step(cls, ctx, result):
         """Append STEP_REMINDER to this step's last tool result once the turn
         has made STEP_REMINDER_AT model calls; otherwise return it unchanged.
 
-        Stored as part of the result, so the model sees it in later steps and
-        turns too. Override to customize (e.g. include ctx.step_index).
+        {name} placeholders are filled from step_reminder_values; anything
+        else in braces stays as written. Stored as part of the result, so the
+        model sees it in later steps and turns too.
         """
         at, reminder = cls.STEP_REMINDER_AT, cls.STEP_REMINDER
         if at is None or not reminder or ctx.step_index < at:
             return result
+        values = cls.step_reminder_values(ctx)
+        reminder = _PLACEHOLDER.sub(lambda m: str(values[m.group(1)]) if m.group(1) in values else m.group(0),
+                                    reminder)
         content = result["content"]
         separator = "\n\n" if content else ""
         return dict(result, content=f"{content}{separator}{reminder}")

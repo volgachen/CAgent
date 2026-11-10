@@ -378,6 +378,32 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, name):
                 await bad.run_turn("hello", session_id="s", store=self.store, pipeline=[], model=scripted())
 
+    async def test_step_reminder_placeholders(self):
+        class Counted(CoffeeAgent):
+            MAX_STEPS = 8
+            TOOL_LIMIT_AT = 5
+            STEP_REMINDER_AT = 2
+            STEP_REMINDER = "还有{remain_steps_to_limit}步就会强制让你停下了（第{step}步，离结束{remain_steps_to_max}步，{unknown}）"
+
+            @classmethod
+            def get_tools(cls, ctx):
+                return {"menu": Tool(lambda *, store, ctx, agent_cls: "菜单", "查询菜单")}
+
+        await Counted.run_turn("hello", session_id="s", store=self.store, pipeline=[], model=scripted(
+            *[{"tool_calls": [call(f"s{n}")]} for n in range(1, 5)], {"content": "收工"}))
+        tools = {m["tool_call_id"]: m["content"] for m in self.store.list_messages("s") if m["role"] == "tool"}
+        self.assertEqual(tools["s1"], "菜单")
+        # Read on the next step: after step 2, steps 3 and 4 can still run tools before step 5.
+        self.assertEqual(tools["s2"], "菜单\n\n还有2步就会强制让你停下了（第2步，离结束5步，{unknown}）")
+        self.assertTrue(tools["s3"].endswith("还有1步就会强制让你停下了（第3步，离结束4步，{unknown}）"))
+        self.assertTrue(tools["s4"].endswith("还有0步就会强制让你停下了（第4步，离结束3步，{unknown}）"))
+
+    async def test_remain_steps_to_limit_falls_back_to_max_steps(self):
+        ctx = Context("s", max_steps=6)
+        ctx.step_index = 2
+        self.assertEqual(BaseAgent.step_reminder_values(ctx),
+                         {"step": 2, "remain_steps_to_limit": 3, "remain_steps_to_max": 3})
+
     async def test_reused_call_id_is_rejected_before_tool_execution(self):
         await self.run_agent(scripted({"tool_calls": [call()]}, {"content": "done"}))
         with self.assertRaisesRegex(ValueError, "reused"):
