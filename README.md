@@ -135,6 +135,17 @@ class Assistant(BaseAgent):
 
 某工具停止本轮（如 finish）或平台请求打断后，同批剩余调用不执行，但仍写入“本轮已停止，未执行工具 X”的配对结果，保证下一步模型输入的工具历史完整有效。
 
+### 步数提醒
+
+`MAX_STEPS` 限制一轮内调用模型的次数（`ctx.step_index`），到达后以 `step_limit` 停止。`STEP_REMINDER_AT = N` 在本轮已调用模型 N 次之后，把 `STEP_REMINDER`（默认“你已经工作足够久了，该休息了。”）追加到该步**最后一个**工具结果的末尾（空一行），之后每一步都追加，模型下一次请求即可看到；不调用工具的步骤不追加。默认 `None`，即不提醒。提醒随工具结果一起入库，后续轮次的历史里也保留。需要动态文字（例如带上当前步数）时重写 `remind_step(ctx, result)`。
+
+~~~python
+class Nalo(BaseAgent):
+    MAX_STEPS = 16
+    STEP_REMINDER_AT = 12
+    STEP_REMINDER = "你已经工作足够久了，该休息了。"
+~~~
+
 ### 工具审批（Human-in-the-loop）
 
 覆盖 `approve_tool_call(store, ctx, tool_call, tool)` 即可为每个工具调用加人工确认。返回 `None` 或 `True` 放行；返回其他值拒绝执行——非空字符串会作为拒绝原因交给模型，其余值使用通用文案。拒绝与跳过一样产出配对的 tool 结果，工具历史始终有效；未知工具不经过审批，直接按错误返回。

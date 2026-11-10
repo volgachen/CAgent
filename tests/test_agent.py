@@ -285,6 +285,51 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.model_messages()[-1]["tool_call_id"], "c")
         ctx.model_messages()
 
+    async def test_step_reminder_on_last_tool_result_from_the_configured_step(self):
+        class RemindedAgent(CoffeeAgent):
+            STEP_REMINDER_AT = 2
+            STEP_REMINDER = "该休息了。"
+
+            @classmethod
+            def get_tools(cls, ctx):
+                return {"menu": Tool(lambda *, store, ctx, agent_cls: {"coffees": ["拿铁", "美式"]}, "查询菜单")}
+
+        ctx = await RemindedAgent.run_turn("hello", session_id="s", store=self.store, pipeline=[], model=scripted(
+            {"tool_calls": [call("a")]},                       # step 1: below the threshold
+            {"tool_calls": [call("b"), call("c")]},            # step 2: only the last result gets it
+            {"tool_calls": [call("d")]},                       # step 3: still reminded
+            {"content": "好的，休息。"}))                       # step 4: no tools, nothing added
+        self.assertEqual(ctx.reply, "好的，休息。")
+        tools = {m["tool_call_id"]: m["content"] for m in self.store.list_messages("s") if m["role"] == "tool"}
+        self.assertFalse(tools["a"].endswith("该休息了。"))
+        self.assertFalse(tools["b"].endswith("该休息了。"))
+        self.assertTrue(tools["c"].endswith("\n\n该休息了。"))
+        self.assertTrue(tools["d"].endswith("\n\n该休息了。"))
+        self.assertEqual(json.loads(tools["c"].rsplit("\n\n", 1)[0])["coffees"], ["拿铁", "美式"])
+        # The model sees the reminder in the next request.
+        self.assertTrue(ctx.model_messages()[-2]["content"].endswith("该休息了。"))
+
+    async def test_step_reminder_is_off_by_default_and_validated(self):
+        await self.run_agent(scripted({"tool_calls": [call()]}, {"content": "done"}))
+        self.assertNotIn("休息", "".join(m["content"] for m in self.store.list_messages("s") if m["role"] == "tool"))
+        for bad in (0, -1, True, "3"):
+            class Bad(CoffeeAgent):
+                STEP_REMINDER_AT = bad
+            with self.assertRaisesRegex(ValueError, "STEP_REMINDER_AT"):
+                await Bad.run_turn("hello", session_id="s", store=self.store, pipeline=[], model=scripted())
+
+    async def test_step_reminder_also_follows_a_skipped_call_at_the_limit(self):
+        class Tight(CoffeeAgent):
+            MAX_STEPS = 1
+            STEP_REMINDER_AT = 1
+            STEP_REMINDER = "该休息了。"
+
+        ctx = await Tight.run_turn("hello", session_id="s", store=self.store, pipeline=[],
+                                   model=scripted({"tool_calls": [call()]}))
+        self.assertEqual(ctx.stop_reason, "step_limit")
+        last = [m for m in self.store.list_messages("s") if m["role"] == "tool"][-1]
+        self.assertTrue(last["content"].endswith("该休息了。"))
+
     async def test_reused_call_id_is_rejected_before_tool_execution(self):
         await self.run_agent(scripted({"tool_calls": [call()]}, {"content": "done"}))
         with self.assertRaisesRegex(ValueError, "reused"):

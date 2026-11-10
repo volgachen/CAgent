@@ -63,6 +63,11 @@ class BaseAgent:
     )
 
     MAX_STEPS = 32
+    # Once a turn has made this many model calls (ctx.step_index), STEP_REMINDER
+    # is appended to the last tool result of every following step, so the model
+    # learns it should wrap up before MAX_STEPS stops the turn. None disables it.
+    STEP_REMINDER_AT = None
+    STEP_REMINDER = "你已经工作足够久了，该休息了。"
     COMPRESSION_TOKEN_THRESHOLD = 1000000
     COMPRESSION_TURN_THRESHOLD = 100
     COMPRESSION_MODEL = None
@@ -137,9 +142,12 @@ class BaseAgent:
         if saved["tool_calls"]:
             # The executor checks the stop/interrupt state before each call and
             # returns a paired "not executed" text result for skipped calls.
-            for call in saved["tool_calls"]:
-                await append_messages(store, ctx, [await execute_tool_call(
-                    call, tools, store, ctx, agent_cls=cls)])
+            last = len(saved["tool_calls"]) - 1
+            for index, call in enumerate(saved["tool_calls"]):
+                result = await execute_tool_call(call, tools, store, ctx, agent_cls=cls)
+                if index == last:
+                    result = cls.remind_step(ctx, result)
+                await append_messages(store, ctx, [result])
         elif ctx.stop_flag:
             return
         elif await maybe_await(store.get_status(ctx.session_id)) == "INTERRUPTED":
@@ -168,6 +176,12 @@ class BaseAgent:
         turn_tool_call_threshold = cls.TURN_COMPRESSION_TOOL_CALL_THRESHOLD
         tool_image_limit = cls.resolve_tool_image_limit()
         agent_name = cls.NAME
+        reminder_at = cls.STEP_REMINDER_AT
+        if reminder_at is not None and (isinstance(reminder_at, bool) or not isinstance(reminder_at, int)
+                                        or reminder_at < 1):
+            raise ValueError("STEP_REMINDER_AT must be a positive integer or None")
+        if not isinstance(cls.STEP_REMINDER, str):
+            raise ValueError("STEP_REMINDER must be a string")
         for name, value in (("max_steps", max_steps),
                             ("compression_token_threshold", compression_token_threshold),
                             ("compression_turn_threshold", compression_turn_threshold),
@@ -313,6 +327,21 @@ class BaseAgent:
         status = "FAILED" if ctx.stop_reason == "failed" else (
             "INTERRUPTED" if ctx.stop_reason in ("interrupted", "cancelled") else "IDLE")
         await maybe_await(store.set_status(ctx.session_id, status))
+
+    @classmethod
+    def remind_step(cls, ctx, result):
+        """Append STEP_REMINDER to this step's last tool result once the turn
+        has made STEP_REMINDER_AT model calls; otherwise return it unchanged.
+
+        Stored as part of the result, so the model sees it in later steps and
+        turns too. Override to customize (e.g. include ctx.step_index).
+        """
+        at, reminder = cls.STEP_REMINDER_AT, cls.STEP_REMINDER
+        if at is None or not reminder or ctx.step_index < at:
+            return result
+        content = result["content"]
+        separator = "\n\n" if content else ""
+        return dict(result, content=f"{content}{separator}{reminder}")
 
     @classmethod
     async def should_continue(cls, store, ctx):
