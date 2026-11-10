@@ -144,7 +144,10 @@ class Nalo(BaseAgent):
     MAX_STEPS = 16
     STEP_REMINDER_AT = 12
     STEP_REMINDER = "你已经工作足够久了，该休息了。"
+    TOOL_LIMIT_AT = 14
 ~~~
+
+`TOOL_LIMIT_AT = N` 在本轮已调用模型 N 次之后，仍照常调用模型，但它发出的工具调用**一律不执行**（也不经过 `approve_tool_call`），每个都以 `TOOL_LIMIT_MESSAGE`（默认“你的这一轮工作调用次数已达到上限，请收尾。如有未完成工作可记录待下一轮工作完成”）作为配对结果，模型只能用一次不带工具的回复收尾。`MAX_STEPS` 仍是硬上限：模型一直坚持调用工具时，到达后以 `step_limit` 停止。`TOOL_LIMIT_AT` 应小于 `MAX_STEPS`，留出收尾的步数；默认 `None`，即不限制。到达 `TOOL_LIMIT_AT` 之后的步骤不再追加 `STEP_REMINDER`。
 
 ### 工具审批（Human-in-the-loop）
 

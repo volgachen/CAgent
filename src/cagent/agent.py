@@ -68,6 +68,12 @@ class BaseAgent:
     # learns it should wrap up before MAX_STEPS stops the turn. None disables it.
     STEP_REMINDER_AT = None
     STEP_REMINDER = "你已经工作足够久了，该休息了。"
+    # From this many model calls on, the model is still called but its tool
+    # calls are not executed: each gets TOOL_LIMIT_MESSAGE as its result, so the
+    # model can only wrap up. MAX_STEPS stays the hard stop; set this below it to
+    # leave room for a final reply. None disables it.
+    TOOL_LIMIT_AT = None
+    TOOL_LIMIT_MESSAGE = "你的这一轮工作调用次数已达到上限，请收尾。如有未完成工作可记录待下一轮工作完成"
     COMPRESSION_TOKEN_THRESHOLD = 1000000
     COMPRESSION_TURN_THRESHOLD = 100
     COMPRESSION_MODEL = None
@@ -143,10 +149,16 @@ class BaseAgent:
             # The executor checks the stop/interrupt state before each call and
             # returns a paired "not executed" text result for skipped calls.
             last = len(saved["tool_calls"]) - 1
+            limited = cls.tool_limit_reached(ctx)
             for index, call in enumerate(saved["tool_calls"]):
-                result = await execute_tool_call(call, tools, store, ctx, agent_cls=cls)
-                if index == last:
-                    result = cls.remind_step(ctx, result)
+                if limited:
+                    # Not executed, not even offered to approve_tool_call; still paired.
+                    result = {"role": "tool", "type": "extra", "tool_call_id": call["id"],
+                              "content": cls.TOOL_LIMIT_MESSAGE}
+                else:
+                    result = await execute_tool_call(call, tools, store, ctx, agent_cls=cls)
+                    if index == last:
+                        result = cls.remind_step(ctx, result)
                 await append_messages(store, ctx, [result])
         elif ctx.stop_flag:
             return
@@ -182,6 +194,11 @@ class BaseAgent:
             raise ValueError("STEP_REMINDER_AT must be a positive integer or None")
         if not isinstance(cls.STEP_REMINDER, str):
             raise ValueError("STEP_REMINDER must be a string")
+        limit_at = cls.TOOL_LIMIT_AT
+        if limit_at is not None and (isinstance(limit_at, bool) or not isinstance(limit_at, int) or limit_at < 1):
+            raise ValueError("TOOL_LIMIT_AT must be a positive integer or None")
+        if not isinstance(cls.TOOL_LIMIT_MESSAGE, str) or not cls.TOOL_LIMIT_MESSAGE.strip():
+            raise ValueError("TOOL_LIMIT_MESSAGE must be a non-empty string")
         for name, value in (("max_steps", max_steps),
                             ("compression_token_threshold", compression_token_threshold),
                             ("compression_turn_threshold", compression_turn_threshold),
@@ -327,6 +344,11 @@ class BaseAgent:
         status = "FAILED" if ctx.stop_reason == "failed" else (
             "INTERRUPTED" if ctx.stop_reason in ("interrupted", "cancelled") else "IDLE")
         await maybe_await(store.set_status(ctx.session_id, status))
+
+    @classmethod
+    def tool_limit_reached(cls, ctx):
+        """True once the turn has made TOOL_LIMIT_AT model calls: tools stop running."""
+        return cls.TOOL_LIMIT_AT is not None and ctx.step_index >= cls.TOOL_LIMIT_AT
 
     @classmethod
     def remind_step(cls, ctx, result):

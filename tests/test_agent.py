@@ -330,6 +330,54 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         last = [m for m in self.store.list_messages("s") if m["role"] == "tool"][-1]
         self.assertTrue(last["content"].endswith("该休息了。"))
 
+    async def test_tool_limit_stops_running_tools_but_lets_the_model_wrap_up(self):
+        ran, asked = [], []
+
+        class Limited(CoffeeAgent):
+            MAX_STEPS = 6
+            TOOL_LIMIT_AT = 2
+            TOOL_LIMIT_MESSAGE = "收尾吧。"
+            STEP_REMINDER_AT = 1
+            STEP_REMINDER = "该休息了。"
+
+            @classmethod
+            def get_tools(cls, ctx):
+                return {"menu": Tool(lambda *, store, ctx, agent_cls: ran.append(ctx.step_index) or "菜单", "查询菜单")}
+
+            @classmethod
+            async def approve_tool_call(cls, store, ctx, tool_call, tool):
+                asked.append(tool_call["id"])
+
+        ctx = await Limited.run_turn("hello", session_id="s", store=self.store, pipeline=[], model=scripted(
+            {"tool_calls": [call("a")]},                    # step 1: runs
+            {"tool_calls": [call("b"), call("c")]},         # step 2: limit reached, nothing runs
+            {"content": "今天先到这里。"}))                  # step 3: the reply
+        self.assertEqual((ctx.stop_reason, ctx.reply), ("completed", "今天先到这里。"))
+        self.assertEqual(ran, [1])
+        self.assertEqual(asked, ["a"])  # limited calls never reach approval
+        tools = {m["tool_call_id"]: m["content"] for m in self.store.list_messages("s") if m["role"] == "tool"}
+        self.assertEqual(tools, {"a": "菜单\n\n该休息了。", "b": "收尾吧。", "c": "收尾吧。"})
+
+    async def test_tool_limit_keeps_max_steps_as_the_hard_stop(self):
+        class Stubborn(CoffeeAgent):
+            MAX_STEPS = 3
+            TOOL_LIMIT_AT = 1
+
+        ctx = await Stubborn.run_turn("hello", session_id="s", store=self.store, pipeline=[], model=scripted(
+            *[{"tool_calls": [call(f"x{n}")]} for n in range(5)]))
+        self.assertEqual((ctx.stop_reason, ctx.step_index), ("step_limit", 3))
+        contents = [m["content"] for m in self.store.list_messages("s") if m["role"] == "tool"]
+        self.assertEqual(contents, [BaseAgent.TOOL_LIMIT_MESSAGE] * 3)
+        self.assertEqual(BaseAgent.TOOL_LIMIT_MESSAGE,
+                         "你的这一轮工作调用次数已达到上限，请收尾。如有未完成工作可记录待下一轮工作完成")
+
+    async def test_tool_limit_is_off_by_default_and_validated(self):
+        self.assertIsNone(BaseAgent.TOOL_LIMIT_AT)
+        for name, value in (("TOOL_LIMIT_AT", 0), ("TOOL_LIMIT_AT", True), ("TOOL_LIMIT_MESSAGE", " ")):
+            bad = type("Bad", (CoffeeAgent,), {name: value})
+            with self.assertRaisesRegex(ValueError, name):
+                await bad.run_turn("hello", session_id="s", store=self.store, pipeline=[], model=scripted())
+
     async def test_reused_call_id_is_rejected_before_tool_execution(self):
         await self.run_agent(scripted({"tool_calls": [call()]}, {"content": "done"}))
         with self.assertRaisesRegex(ValueError, "reused"):
