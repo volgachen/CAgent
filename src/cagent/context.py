@@ -44,6 +44,9 @@ class Context:
     max_steps: int = 8
     stop_flag: bool = False
     stop_reason: str | None = None
+    # Why the turn failed, set when stop_reason becomes "failed":
+    # {"type", "message", "step"}. Recorded on the turn_end mark.
+    error: dict | None = None
     agent_name: str = "Agent"
     tools: dict = field(default_factory=dict)
     pending_messages: list[str] = field(default_factory=list)

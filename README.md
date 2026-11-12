@@ -202,7 +202,9 @@ post_run_turn(store, ctx)            # 移除临时标记并释放状态
 
 ## 轮末压缩
 
-每轮结束写入 turn_end mark（stop_reason、num_tokens、usage 等）。三个条件任一满足即触发：有效上下文 token 达到 `COMPRESSION_TOKEN_THRESHOLD`、上次压缩后完成轮数达到 `COMPRESSION_TURN_THRESHOLD`、`FORCE_COMPRESSION=True`。阈值设 None 关闭；默认值仅为占位，应按实际模型调小。
+每轮结束写入 turn_end mark（stop_reason、num_tokens、usage 等）。stop_reason 为 failed 时还带 `error`：`{"type": 异常类名, "message": 异常信息（超过 `ERROR_MESSAGE_LIMIT`=2000 字截断）, "step": 出错时是第几次模型调用（0 表示第一次调用之前）}`，异常照常向上抛出。信息里可能含模型服务的报错原文，需要脱敏时重写 `describe_error(exc, ctx)`。
+
+全局压缩在以下三个条件任一满足时触发：有效上下文 token 达到 `COMPRESSION_TOKEN_THRESHOLD`、上次压缩后完成轮数达到 `COMPRESSION_TURN_THRESHOLD`、`FORCE_COMPRESSION=True`。阈值设 None 关闭；默认值仅为占位，应按实际模型调小。
 
 "完成轮"指 stop_reason 为 completed 或 step_limit 的回合（`COMPRESSIBLE_STOP_REASONS`）：步数上限只在一整步结束后截停，工具调用都有结果，历史与正常完成的回合一样完整，可以作为压缩边界、计入轮数、被区间压缩覆盖。interrupted、cancelled、failed 的回合不算；最后一轮是这几种时，`compress_session` 不压缩。
 

@@ -270,9 +270,59 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_status("s"), "FAILED")
         self.assertEqual(self.store.list_messages("s")[-2]["role"], "assistant")
         self.assertEqual(self.store.list_messages("s")[-1]["metadata"]["stop_reason"], "failed")
+        self.assertEqual(self.store.list_messages("s")[-1]["metadata"]["error"],
+                         {"type": "RuntimeError", "message": "connection lost after action", "step": 1})
         with self.assertRaisesRegex(ValueError, "recovery"):
             await self.run_agent(scripted({"content": "unsafe retry"}))
         self.assertEqual(len(self.store.list_messages("s")), 3)
+
+    async def test_model_failure_is_recorded_on_turn_end(self):
+        calls = 0
+
+        async def model(*, messages, tools, tool_choice=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"tool_calls": [call()], "usage": {"prompt_tokens": 10}}
+            raise ConnectionError("gateway returned 502")
+
+        with self.assertRaisesRegex(ConnectionError, "502"):
+            await self.run_agent(model)
+        end = self.store.list_messages("s")[-1]
+        self.assertEqual(end["name"], "turn_end")
+        self.assertEqual(end["metadata"]["stop_reason"], "failed")
+        self.assertEqual(end["metadata"]["error"],
+                         {"type": "ConnectionError", "message": "gateway returned 502", "step": 2})
+        self.assertEqual(end["metadata"]["usage"], [{"prompt_tokens": 10}])
+
+    async def test_long_error_message_is_truncated(self):
+        async def model(*, messages, tools, tool_choice=None):
+            raise RuntimeError("x" * 5000)
+
+        with self.assertRaises(RuntimeError):
+            await self.run_agent(model)
+        error = self.store.list_messages("s")[-1]["metadata"]["error"]
+        self.assertEqual(len(error["message"]), BaseAgent.ERROR_MESSAGE_LIMIT + 1)
+        self.assertTrue(error["message"].endswith("…"))
+        self.assertEqual(error["step"], 1)
+
+    async def test_describe_error_can_be_overridden(self):
+        class RedactingAgent(CoffeeAgent):
+            @classmethod
+            def describe_error(cls, exc, ctx):
+                return {"type": type(exc).__name__, "message": "[redacted]", "step": ctx.step_index}
+
+        async def model(*, messages, tools, tool_choice=None):
+            raise RuntimeError("api key sk-secret rejected")
+
+        with self.assertRaises(RuntimeError):
+            await RedactingAgent.run_turn("hi", session_id="s", store=self.store,
+                                          pipeline=[], model=model)
+        self.assertEqual(self.store.list_messages("s")[-1]["metadata"]["error"]["message"], "[redacted]")
+
+    async def test_successful_turn_has_no_error(self):
+        await self.run_agent(scripted({"content": "好的"}))
+        self.assertNotIn("error", self.store.list_messages("s")[-1]["metadata"])
 
     async def test_step_limit_preserves_tool_pairing(self):
         class LimitedAgent(CoffeeAgent):

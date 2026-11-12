@@ -257,8 +257,9 @@ class BaseAgent:
         except asyncio.CancelledError:
             ctx.stop("cancelled")
             raise
-        except Exception:
+        except Exception as exc:
             ctx.stop("failed")
+            ctx.error = cls.describe_error(exc, ctx)
             raise
         finally:
             original_error = ctx.stop_reason in ("failed", "cancelled")
@@ -497,6 +498,18 @@ class BaseAgent:
     async def post_run_step(cls, store, ctx):
         pass
 
+    ERROR_MESSAGE_LIMIT = 2000
+
+    @classmethod
+    def describe_error(cls, exc, ctx):
+        """What turn_end records about a failure. `step` is the model call the
+        failure happened in (1-based; 0 = before the first model call).
+        Override to redact provider details before they are persisted."""
+        message = str(exc)
+        if len(message) > cls.ERROR_MESSAGE_LIMIT:
+            message = message[:cls.ERROR_MESSAGE_LIMIT] + "…"
+        return {"type": type(exc).__name__, "message": message, "step": ctx.step_index}
+
     @classmethod
     async def record_turn(cls, store, ctx, count_tokens=None):
         """Persist diagnostics even when failed tool history cannot be projected."""
@@ -506,14 +519,16 @@ class BaseAgent:
         except Exception as exc:
             ctx.num_tokens = None
             ctx.token_count_error = f"{type(exc).__name__}: {exc}"
+        metadata = {
+            "turn_id": ctx.turn_id, "stop_reason": ctx.stop_reason,
+            "turn_compression_applied": ctx.turn_compression_applied,
+            "num_tokens": ctx.num_tokens, "token_count_is_estimate": ctx.token_count_is_estimate,
+            "token_count_error": ctx.token_count_error, "usage": ctx.usage,
+        }
+        if ctx.error is not None:
+            metadata["error"] = ctx.error
         await append_messages(store, ctx, [{
-            "id": ctx.turn_id, "role": "mark", "name": "turn_end",
-            "metadata": {
-                "turn_id": ctx.turn_id, "stop_reason": ctx.stop_reason,
-                "turn_compression_applied": ctx.turn_compression_applied,
-                "num_tokens": ctx.num_tokens, "token_count_is_estimate": ctx.token_count_is_estimate,
-                "token_count_error": ctx.token_count_error, "usage": ctx.usage,
-            },
+            "id": ctx.turn_id, "role": "mark", "name": "turn_end", "metadata": metadata,
         }])
 
     @classmethod
