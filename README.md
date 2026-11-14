@@ -216,7 +216,7 @@ post_run_turn(store, ctx)            # 移除临时标记并释放状态
 
 ### 本轮压缩
 
-`TURN_COMPRESSION_TOOL_CALL_THRESHOLD`（默认 None 关闭）：单轮工具调用次数达到该值时，在写 turn_end 之前把本轮压缩为一条摘要。`pre_run_turn` 在内存中的 `ctx.messages` 里插入一个临时标记 `tmp_turn_start_mark`（从不写入 Store）；轮末若 stop_reason 为 completed 或 step_limit 且满足阈值，`compress_turn` 把标记替换为 `TURN_COMPRESSION_MARKER` 提示语，连同之前的上下文与标记之后的全部消息（含本轮用户输入与最终回复）以 `TURN_COMPRESSION_INSTRUCTION` 发给压缩模型。摘要以 name=turn_summary 的 user 消息写入（只存摘要正文，不加前缀），其 `metadata.replaced_message_ids` 列出被替换的消息，这次写入即原子生效；之后被替换消息被软删除。摘要无效、未缩小上下文或被打断时保留原始本轮记录，`ctx.turn_compression_error` 说明原因。无论是否压缩，`post_run_turn` 都会移除临时标记。本轮压缩完成后才统计 token 并判断全局压缩，因此全局阈值看到的是压缩后的上下文。
+`TURN_COMPRESSION_TOOL_CALL_THRESHOLD`（默认 None 关闭）：单轮工具调用次数达到该值时，在写 turn_end 之前把本轮压缩为一条摘要。`pre_run_turn` 在内存中的 `ctx.messages` 里插入一个临时标记 `tmp_turn_start_mark`（从不写入 Store）；轮末若 stop_reason 为 completed 或 step_limit 且满足阈值，`compress_turn` 把标记替换为 `TURN_COMPRESSION_MARKER` 提示语（设为 None 或空字符串时不插入任何消息，此时需由 `TURN_COMPRESSION_INSTRUCTION` 自行说明总结哪一部分），连同之前的上下文与标记之后的全部消息（含本轮用户输入与最终回复）以 `TURN_COMPRESSION_INSTRUCTION` 发给压缩模型。摘要以 name=turn_summary 的 user 消息写入（只存摘要正文，不加前缀），其 `metadata.replaced_message_ids` 列出被替换的消息，这次写入即原子生效；之后被替换消息被软删除。摘要无效、未缩小上下文或被打断时保留原始本轮记录，`ctx.turn_compression_error` 说明原因。无论是否压缩，`post_run_turn` 都会移除临时标记。本轮压缩完成后才统计 token 并判断全局压缩，因此全局阈值看到的是压缩后的上下文。
 
 `COUNT_TOKENS` 可注入与实际模型匹配的 tokenizer（计入适配器额外注入的内容）；默认按 UTF-8 JSON 字节数除以 3 粗略估算。空闲期可绕过用户输入直接压缩：
 

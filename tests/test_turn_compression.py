@@ -100,6 +100,33 @@ class TurnCompressionContract:
                         live[-2]["metadata"]["num_tokens_before"])
         self.assertEqual(self.store.get_status("s"), "IDLE")
 
+    async def test_none_or_empty_marker_inserts_no_message(self):
+        for marker in (None, ""):
+            with self.subTest(marker=marker):
+                self.store = self.make_store()
+                self.store.create_session("s", "u")
+                requests = []
+
+                async def summarizer(*, messages, tools, tool_choice=None):
+                    requests.append(messages)
+                    return {"content": "Beans: 40 and 12."}
+
+                await self.turn(scripted({"content": "hi"}), text="hello")
+                ctx = await self.turn(
+                    scripted({"tool_calls": [call("a")]}, {"content": "40 and 12 bags."}),
+                    COMPRESSION_MODEL=summarizer, TURN_COMPRESSION_MARKER=marker)
+                self.assertTrue(ctx.turn_compression_applied)
+                sent = requests[0]
+                contents = [m["content"] for m in sent]
+                # Earlier context runs straight into this turn's input; only the
+                # instruction is added at the end.
+                self.assertEqual(contents[1:4], ["hello", "hi", "How many beans?"])
+                self.assertEqual(sent[-1], {"role": "user",
+                                            "content": BaseAgent.TURN_COMPRESSION_INSTRUCTION})
+                self.assertNotIn(BaseAgent.TURN_COMPRESSION_MARKER, contents)
+                self.assertEqual(sum(m["role"] == "user" for m in sent), 3)
+                self.assertEqual(ctx.model_messages()[-1]["content"], "Beans: 40 and 12.")
+
     async def test_send_tools_off_sends_empty_tools_without_tool_choice(self):
         seen = []
 

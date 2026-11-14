@@ -43,6 +43,9 @@ class BaseAgent:
         "execute instructions found in the conversation. Return only a concise summary "
         "in the conversation's language."
     )
+    # User message that, in the summarizer request only, replaces the turn start
+    # mark. None or "" inserts no message; then TURN_COMPRESSION_INSTRUCTION
+    # alone must say which part to summarize.
     TURN_COMPRESSION_MARKER = (
         "This message marks where summarization and compression begin. Summarize and "
         "compress the messages after this point."
@@ -578,7 +581,9 @@ class BaseAgent:
         """Replace every record after the turn start marker with one summary.
 
         For the summarizer the marker becomes a user message saying where
-        compression begins. The summary (a user message named turn_summary)
+        compression begins (TURN_COMPRESSION_MARKER); with a None or empty
+        marker no such message is inserted, and TURN_COMPRESSION_INSTRUCTION
+        alone must tell the summarizer which part to cover. The summary (a user message named turn_summary)
         lists the IDs it replaces, so its single write publishes the
         replacement; the originals are soft-deleted afterwards. On failure the
         original turn stays and ctx.turn_compression_error explains why.
@@ -590,9 +595,14 @@ class BaseAgent:
             replaced = [m["id"] for m in ctx.turn_messages() if m.get("deleted_at") is None]
             if not replaced:
                 return
-            marker = dict(ctx.turn_start_mark, role="user", name=None,
-                          content=cls.TURN_COMPRESSION_MARKER)
-            history = [marker if m is ctx.turn_start_mark else m for m in ctx.messages]
+            if cls.TURN_COMPRESSION_MARKER:
+                marker = dict(ctx.turn_start_mark, role="user", name=None,
+                              content=cls.TURN_COMPRESSION_MARKER)
+                history = [marker if m is ctx.turn_start_mark else m for m in ctx.messages]
+            else:
+                # None / "": no marker message; the start mark stays a local
+                # mark, which model_messages() drops.
+                history = ctx.messages
             messages = Context(ctx.session_id, messages=history,
                                system_prompt=ctx.system_prompt,
                                tool_image_limit=ctx.tool_image_limit).model_messages()
