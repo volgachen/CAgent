@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -37,6 +38,10 @@ class ToolAgent(Quiet):
         return {"lookup": Tool(lookup, "Look something up")}
 
 
+def json_text(messages):
+    return json.dumps(messages, ensure_ascii=False)
+
+
 class RangeCompressionContract:
     def setUp(self):
         self.store = self.make_store()
@@ -46,8 +51,11 @@ class RangeCompressionContract:
         """Await, then move the rows it saved to T0 + hours (keeping their order)."""
         before = {m["id"] for m in self.store.list_messages("s", include_deleted=True)}
         result = await awaitable
+        # Rows the framework dated itself (a range summary placed after what it
+        # covers) keep their time; only rows saved "now" are moved.
         new = [m for m in self.store.list_messages("s", include_deleted=True)
-               if m["id"] not in before]
+               if m["id"] not in before
+               and datetime.fromisoformat(m["created_at"]) > T0 + timedelta(hours=hours)]
         for offset, message in enumerate(new):
             self.set_time(message["id"], T0 + timedelta(hours=hours, microseconds=offset))
         return result
@@ -260,23 +268,172 @@ class RangeCompressionContract:
         self.assertEqual(ctx.compression_kind, "session", ctx.compression_error)
         self.assertEqual(self.contents(ctx), ["Whole summary"])
 
-    async def test_failed_last_turn_still_blocks_compression(self):
-        await self.three_turns()
-
+    async def failed_turn(self, text, hours):
         async def broken(*, messages, tools, tool_choice=None):
             raise RuntimeError("provider down")
 
         with self.assertRaises(RuntimeError):
-            await self.turn("boom", 21, model=broken)
+            await self.turn(text, hours, model=broken)
         self.store.set_status("s", "IDLE")
+
+    async def cancelled_turn(self, text, hours):
+        # A turn the host cancelled: its input, then a cancelled turn_end.
+        await self.at(hours, self._save([
+            {"role": "user", "type": "signal", "content": text},
+            {"role": "mark", "name": "turn_end",
+             "metadata": {"turn_id": f"c{hours}", "stop_reason": "cancelled"}}]))
+
+    async def _save(self, messages):
+        self.store.save_messages("s", messages)
+
+    def ids(self, text):
+        # (first, last) visible row ids of the turn whose input is text.
+        rows = self.store.list_messages("s")
+        first = next(i for i, m in enumerate(rows) if m["content"] == text)
+        end = next(i for i in range(first + 1, len(rows)) if rows[i].get("name") == "turn_end")
+        return rows[first]["id"], rows[end - 1]["id"]
+
+    def users(self):
+        return [m["content"].split(" ")[0] for m in self.store.list_messages("s")
+                if m["role"] == "user"]
+
+    async def test_failed_newest_turn_does_not_block_compression(self):
+        await self.three_turns()
+        await self.failed_turn("boom", 21)
         ctx = await self.compress(T0 + timedelta(hours=5))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_skip_reason)
+        # The failed turn is after the range: it stays, after the summary.
+        self.assertEqual(self.users(), ["old", "Range", "boom"])
+        self.assertEqual(self.store.get_status("s"), "IDLE")
+
+    async def test_whole_history_compression_after_a_cancelled_newest_turn(self):
+        await self.three_turns()
+        await self.cancelled_turn("stopped", 21)
+        ctx = await self.compress(None, model=scripted({"content": "Whole summary"}))
+        self.assertEqual(ctx.compression_kind, "session", ctx.compression_skip_reason)
+        # Through the last completed turn; the cancelled one stays after it.
+        self.assertEqual(self.contents(ctx), ["Whole summary", "stopped"])
+
+    async def test_nothing_completed_is_skipped_with_a_reason(self):
+        await self.cancelled_turn("stopped", 1)
+        ctx = await self.compress(None)
         self.assertFalse(ctx.compression_applied)
-        self.assertIsNone(ctx.compression_kind)
+        self.assertEqual(ctx.compression_skip_reason, "no completed turns to compress yet")
+        await self.turn("old " + LONG, 2, "old reply")
+        await self.compress(None, model=scripted({"content": "Whole summary"}))
+        ctx = await self.compress(None)
+        self.assertEqual(ctx.compression_skip_reason, "no completed turns since the last compression")
+        self.assertEqual(self.store.get_status("s"), "IDLE")
+
+    async def test_cancelled_turns_inside_a_range_are_summarized(self):
+        await self.turn("old " + LONG, 0, "old reply")
+        await self.cancelled_turn("stopped", 5)
+        await self.turn("mid " + LONG, 10, "mid reply")
+        ctx = await self.compress(T0 + timedelta(hours=4))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_skip_reason)
+        self.assertEqual(self.users(), ["old", "Range"])
+
+    async def test_until_stops_before_later_turns_and_places_the_summary_there(self):
+        await self.three_turns()
+        requests = []
+
+        async def summarizer(*, messages, tools, tool_choice=None):
+            requests.append(messages)
+            return {"content": "Range summary"}
+
+        ctx = await self.compress(T0 + timedelta(hours=5), model=summarizer,
+                                  until=T0 + timedelta(hours=15))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_skip_reason)
+        # Only the mid turn; the summary sits where it was, before the new turn.
+        self.assertEqual(self.users(), ["old", "Range", "new"])
+        sent = json_text(requests[0])
+        self.assertIn("mid reply", sent)
+        self.assertNotIn("new reply", sent)
+        fresh = await Quiet.run_turn("next", session_id="s", store=self.store, pipeline=[],
+                                     model=scripted({"content": "fine"}))
+        self.assertEqual(self.contents(fresh)[:5],
+                         ["old " + LONG, "old reply", "Range summary", "new " + LONG, "new reply"])
+
+    async def test_until_excludes_a_turn_not_ended_before_it(self):
+        await self.three_turns()
+        # The mid turn ends just after hour 10: until at hour 10 leaves it out.
+        ctx = await self.compress(T0 + timedelta(hours=5), until=T0 + timedelta(hours=10))
+        self.assertFalse(ctx.compression_applied)
+        self.assertEqual(ctx.compression_skip_reason, "no completed turns between the given times")
+
+    async def test_until_after_a_cancelled_turn_stops_at_the_completed_one_before(self):
+        await self.turn("old " + LONG, 0, "old reply")
+        await self.turn("mid " + LONG, 10, "mid reply")
+        await self.cancelled_turn("stopped", 12)
+        await self.turn("new " + LONG, 20, "new reply")
+        ctx = await self.compress(T0 + timedelta(hours=5), until=T0 + timedelta(hours=15))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_skip_reason)
+        self.assertEqual(self.users(), ["old", "Range", "stopped", "new"])
+
+    async def test_span_compresses_exactly_the_selected_turns(self):
+        await self.three_turns()
+        await self.cancelled_turn("stopped", 21)
+        first, last = self.ids("mid " + LONG)
+        requests = []
+
+        async def summarizer(*, messages, tools, tool_choice=None):
+            requests.append(messages)
+            return {"content": "Range summary"}
+
+        ctx = await self.compress(None, model=summarizer, span=(first, last))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_skip_reason)
+        self.assertEqual(self.users(), ["old", "Range", "new", "stopped"])
+        sent = json_text(requests[0])
+        self.assertIn("old reply", sent)       # earlier history, as context
+        self.assertNotIn("new reply", sent)    # nothing after the span
+        self.assertEqual(self.store.get_status("s"), "IDLE")
+
+    async def test_span_may_contain_cancelled_turns_and_earlier_range_summaries(self):
+        await self.turn("old " + LONG, 0, "old reply")
+        await self.cancelled_turn("stopped", 5)
+        await self.turn("mid " + LONG, 10, "mid reply")
+        await self.turn("new " + LONG, 20, "new reply")
+        first, _ = self.ids("stopped")
+        _, last = self.ids("mid " + LONG)
+        ctx = await self.compress(None, span=(first, last), model=scripted({"content": "First range"}))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_skip_reason)
+        self.assertEqual(self.users(), ["old", "First", "new"])
+        summary = next(m for m in self.store.list_messages("s") if m.get("name") == "range_summary")
+        _, last = self.ids("new " + LONG)
+        ctx = await self.compress(None, span=(summary["id"], last),
+                                  model=scripted({"content": "Second range"}))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_skip_reason)
+        self.assertEqual(self.users(), ["old", "Second"])
+
+    async def test_span_that_is_not_whole_completed_turns_is_refused(self):
+        await self.turn("old " + LONG, 0, "old reply")
+        await self.turn("mid " + LONG, 10, "mid reply")
+        await self.cancelled_turn("stopped", 12)
+        old_first, old_last = self.ids("old " + LONG)
+        mid_first, mid_last = self.ids("mid " + LONG)
+        _, stop_last = self.ids("stopped")
+        before = [m["id"] for m in self.store.list_messages("s")]
+        for span, reason in (
+            ((old_last, mid_last), "whole turns only"),          # starts mid-turn
+            ((old_first, mid_first), "whole turns only"),        # ends mid-turn
+            ((old_first, stop_last), "did not complete normally"),
+            ((old_first, "nope"), "not in this session"),
+        ):
+            with self.subTest(span=span):
+                ctx = await self.compress(None, span=span)
+                self.assertFalse(ctx.compression_applied)
+                self.assertIn(reason, ctx.compression_skip_reason)
+        self.assertEqual([m["id"] for m in self.store.list_messages("s")], before)
+        self.assertEqual(self.store.get_status("s"), "IDLE")
 
     async def test_invalid_arguments(self):
         await self.three_turns()
         for kwargs in ({"since": datetime(2026, 1, 1)}, {"since": "yesterday"},
-                       {"since": T0, "instruction": " "}):
+                       {"since": T0, "instruction": " "},
+                       {"until": T0}, {"since": T0, "until": T0},
+                       {"since": T0, "until": datetime(2026, 1, 2)},
+                       {"since": T0, "span": ("a", "b")},
+                       {"span": ("a",)}, {"span": "ab"}, {"span": ("a", "")}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 await BaseAgent.compress_session(session_id="s", store=self.store,
                                                  model=scripted(), **kwargs)

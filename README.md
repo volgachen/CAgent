@@ -206,7 +206,7 @@ post_run_turn(store, ctx)            # 移除临时标记并释放状态
 
 全局压缩在以下三个条件任一满足时触发：有效上下文 token 达到 `COMPRESSION_TOKEN_THRESHOLD`、上次压缩后完成轮数达到 `COMPRESSION_TURN_THRESHOLD`、`FORCE_COMPRESSION=True`。阈值设 None 关闭；默认值仅为占位，应按实际模型调小。
 
-"完成轮"指 stop_reason 为 completed 或 step_limit 的回合（`COMPRESSIBLE_STOP_REASONS`）：步数上限只在一整步结束后截停，工具调用都有结果，历史与正常完成的回合一样完整，可以作为压缩边界、计入轮数、被区间压缩覆盖。interrupted、cancelled、failed 的回合不算；最后一轮是这几种时，`compress_session` 不压缩。
+"完成轮"指 stop_reason 为 completed 或 step_limit 的回合（`COMPRESSIBLE_STOP_REASONS`）：步数上限只在一整步结束后截停，工具调用都有结果，历史与正常完成的回合一样完整，可以作为压缩边界、计入轮数、被区间压缩覆盖。interrupted、cancelled、failed 的回合不算：不计入轮数、不能作为压缩边界，但可以被区间压缩覆盖（夹在区间中间时，读取时补齐的工具配对保证历史合法）。手动压缩（`compress_session`）不看最新一轮：最新一轮取消或失败时，压缩到它之前最后一个完成轮为止，它本身原样保留。
 
 压缩流程：以 compression_started mark 固定截止某个 turn_end 的边界 → 总结边界前历史（禁止工具调用）→ 校验摘要非空、无工具调用、确实缩小上下文 → 原子写入 compression_completed mark 才生效，原始记录不删除。摘要作为 user message 呈现（原样发送，不加前缀），不会成为 system 指令。压缩失败（网络、空摘要、过长、写入失败、打断）时旧上下文保持有效，`ctx.compression_error` 说明原因，已完成的回复仍可返回。
 
@@ -226,10 +226,14 @@ ctx = await Assistant.compress_session(
     system_prompt="你是一个简洁友好的中文助手。")  # 与正常对话一致，用于统计
 ~~~
 
-`compress_session` 还接受两个可选参数：
+`compress_session` 还接受这些可选参数：
 
 - `instruction`：整个替换本次压缩的指令（默认 `COMPRESSION_INSTRUCTION`，区间压缩为 `RANGE_COMPRESSION_INSTRUCTION`）。
-- `since`：带时区的 `datetime` 或 ISO 字符串，只压缩从该时间开始的回合（区间压缩），更早的历史保持原样。区间按整轮对齐：从第一个"首条消息 `created_at >= since`"的回合开始，到最后一个完成轮（completed 或 step_limit）的 turn_end 为止；开始于 since 之前的回合整体保留。做法与本轮压缩相同：压缩模型看到之前的历史、`RANGE_COMPRESSION_MARKER` 提示语和区间内消息，摘要以 name=range_summary 的 user 消息（只存摘要正文）追加在末尾，`metadata.replaced_message_ids` 列出被替代的消息（turn_end 等 mark 保留），写入后原消息软删除。区间只在有效历史（最新整段摘要之后）里查找，所以之前的整段摘要总会保留；较早的区间摘要按 `metadata.since`（其覆盖内容的起点）而非写入时间判断是否落在区间内。since 之后没有已完成回合时不压缩，`ctx.compression_skip_reason` 说明原因。成功时 `ctx.compression_kind` 为 `"session"`（未传 since）或 `"range"`。
+- `since`：带时区的 `datetime` 或 ISO 字符串，只压缩从该时间开始的回合（区间压缩），更早的历史保持原样。区间按整轮对齐：从第一个"首条消息 `created_at >= since`"的回合开始，到最后一个完成轮（completed 或 step_limit）的 turn_end 为止；开始于 since 之前的回合整体保留，区间中间取消或失败的回合一并压缩。做法与本轮压缩相同：压缩模型看到之前的历史、`RANGE_COMPRESSION_MARKER` 提示语和区间内消息（区间之后的不发），摘要以 name=range_summary 的 user 消息（只存摘要正文）写入，`metadata.replaced_message_ids` 列出被替代的消息（turn_end 等 mark 保留），写入后原消息软删除。区间之后还有消息时，摘要的 `created_at` 取区间最后一条记录之后 1 微秒，所以摘要占据区间原来的位置，之后的消息仍排在它后面。区间只在有效历史（最新整段摘要之后）里查找，所以之前的整段摘要总会保留；较早的区间摘要按 `metadata.since`（其覆盖内容的起点）而非写入时间判断是否落在区间内。
+- `until`：需与 `since` 同时给出，且晚于它。区间只到"在 until 之前结束"的最后一个完成轮为止（以 turn_end 的 `created_at` 判断），之后的回合保留在摘要之后。适合在第二天已经开始后再压缩前一天。
+- `span`：`(first_message_id, last_message_id)`，精确压缩这一段（例如界面里多选的消息），不能与 since / until 同时使用。这一段必须由完整的回合（或之前的区间摘要）组成：first 是某一轮第一条可见消息，last 是某一轮最后一条可见消息，且最后一轮是完成轮；中间可以有取消或失败的回合。不符合时不会扩大范围，直接不压缩并在 `ctx.compression_skip_reason` 说明原因。
+
+没有可压缩的内容时（例如 since 之后没有完成轮、还没有任何完成轮、上次压缩后没有新的完成轮）不压缩，`ctx.compression_skip_reason` 说明原因。成功时 `ctx.compression_kind` 为 `"session"`（整段压缩）或 `"range"`（since 或 span）。
 
 ~~~python
 from datetime import datetime, timedelta, timezone

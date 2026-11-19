@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .context import COMPRESSIBLE_STOP_REASONS, Context, append_messages, is_compressible_turn_end
 from .images import Image, normalize_images as _normalize_images, split_interleaved as _split_interleaved
@@ -653,19 +653,38 @@ class BaseAgent:
 
     @classmethod
     async def compress_session(cls, *, session_id, store: Store, model, count_tokens=None,
-                               system_prompt=None, since=None, instruction=None):
-        """External idle checks may call this directly, without inventing a user turn.
+                               system_prompt=None, since=None, instruction=None, until=None,
+                               span=None):
+        """Compress an idle session's history now, without inventing a user turn.
 
-        Without since, everything through the last completed turn is summarized
-        (a compression_completed mark). With since (a timezone-aware datetime or
-        ISO string), only the turns starting at or after it are summarized into
-        one range_summary user row; earlier history, including an earlier
-        whole-history summary, stays as it is. instruction replaces the default
-        summarizer instruction.
+        Without since or span, everything through the last completed turn is
+        summarized (a compression_completed mark). With since (a timezone-aware
+        datetime or ISO string), only the turns starting at or after it are
+        summarized into one range_summary user row; earlier history, including
+        an earlier whole-history summary, stays as it is. until (needs since)
+        stops the range at the last completed turn that ended before it. span
+        (first_id, last_id) summarizes exactly those whole turns. A range
+        summary goes right after what it covers, so later rows stay after it.
+        instruction replaces the default summarizer instruction.
+
+        Turns after the compressed part don't matter: a newest turn that was
+        cancelled or failed stays as it is. Turns inside a range may have been
+        cancelled or failed; the range ends at a completed turn.
         ctx.compression_kind tells which one was saved; ctx.compression_skip_reason
-        explains a range that had nothing to compress.
+        explains why nothing was compressed.
         """
-        since = cls._parse_since(since)
+        since = cls._parse_time(since, "since")
+        until = cls._parse_time(until, "until")
+        if until is not None and since is None:
+            raise ValueError("until needs since")
+        if until is not None and until <= since:
+            raise ValueError("until must be after since")
+        if span is not None:
+            if since is not None:
+                raise ValueError("span excludes since / until")
+            if (not isinstance(span, (list, tuple)) or len(span) != 2
+                    or not all(isinstance(i, str) and i for i in span)):
+                raise ValueError("span must be (first_message_id, last_message_id)")
         if instruction is not None and (not isinstance(instruction, str) or not instruction.strip()):
             raise ValueError("instruction must be a non-empty string or None")
         system_prompt = cls.resolve_system_prompt(system_prompt)
@@ -676,20 +695,21 @@ class BaseAgent:
                       token_count_is_estimate=count_tokens is None, system_prompt=system_prompt,
                       tool_image_limit=cls.resolve_tool_image_limit())
         ctx.add_messages(await maybe_await(store.list_messages(session_id, include_deleted=True)))
-        last_turn = next((m for m in reversed(ctx.messages)
-                          if m["role"] == "mark" and m.get("name") == "turn_end"
-                          and m.get("deleted_at") is None), None)
-        if (last_turn is None
-                or last_turn["metadata"]["stop_reason"] not in COMPRESSIBLE_STOP_REASONS):
-            return ctx
-        ctx.stop(last_turn["metadata"]["stop_reason"])
-        if not cls.should_compress(ctx):
-            return ctx
         selected = None
-        if since is not None:
-            selected = cls.select_compression_range(ctx, since)
-            if selected is None:
-                return ctx
+        if span is not None:
+            selected = cls.select_compression_span(ctx, *span)
+        elif since is not None:
+            selected = cls.select_compression_range(ctx, since, until)
+        elif ctx.turns_since_compression == 0:
+            summary, _ = ctx.active_history()
+            ctx.compression_skip_reason = (
+                "no completed turns since the last compression" if summary is not None
+                else "no completed turns to compress yet")
+            return ctx
+        if (span is not None or since is not None) and selected is None:
+            return ctx
+        # The compressed part ends at a completed turn, whatever came later.
+        ctx.stop("completed")
         await maybe_await(store.set_status(session_id, "RUNNING"))
         try:
             if selected is None:
@@ -706,19 +726,19 @@ class BaseAgent:
         return ctx
 
     @staticmethod
-    def _parse_since(since):
-        if since is None:
+    def _parse_time(value, name):
+        if value is None:
             return None
-        if isinstance(since, str):
+        if isinstance(value, str):
             try:
-                since = datetime.fromisoformat(since)
+                value = datetime.fromisoformat(value)
             except ValueError:
-                raise ValueError("since must be an ISO 8601 timestamp") from None
-        if not isinstance(since, datetime):
-            raise ValueError("since must be a datetime, an ISO 8601 string or None")
-        if since.tzinfo is None:
-            raise ValueError("since must include a timezone")
-        return since
+                raise ValueError(f"{name} must be an ISO 8601 timestamp") from None
+        if not isinstance(value, datetime):
+            raise ValueError(f"{name} must be a datetime, an ISO 8601 string or None")
+        if value.tzinfo is None:
+            raise ValueError(f"{name} must include a timezone")
+        return value
 
     @staticmethod
     def _created_at(message):
@@ -731,59 +751,130 @@ class BaseAgent:
         return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
 
     @classmethod
-    def select_compression_range(cls, ctx, since):
-        """Pick the records a since-compression replaces, aligned to whole turns.
+    def compression_segments(cls, ctx):
+        """The active history (after the whole-history summary) as segments.
 
-        Returns (start, end) indexes into ctx.messages: start is the first record
-        of the earliest turn whose first message was created at or after since,
-        end is the last completed turn_end. Only the active history (after the
-        whole-history summary, if any) is searched, so that summary always stays.
-        Returns None with ctx.compression_skip_reason set when no completed turn
-        qualifies.
+        A segment is a range_summary row on its own, or a turn: its records
+        through its turn_end. Each is a dict with start / end (indexes into
+        ctx.messages), first_id / last_id (its first and last visible rows:
+        not soft-deleted, not hidden by a range summary), time (a turn: its
+        first record's created_at, deleted or not; a range summary: the start
+        of what it covers, metadata.since), completed (the turn ended
+        normally; always True for a range summary), and range_summary.
+        Turns a range summary replaced belong to it and get no segment; so do
+        turns with nothing left visible. Records after the last turn_end (a
+        turn still running) are not in any segment.
         """
         _, records = ctx.active_history()
         offset = len(ctx.messages) - len(records)
-        end = next((offset + i for i in range(len(records) - 1, -1, -1)
-                    if is_compressible_turn_end(records[i])), None)
-        # Segments of the active history: each range_summary row alone, and each
-        # turn (its records through its turn_end). A turn a range summary
-        # already replaced is covered by that summary's segment and skipped.
         covered = set()
         for message in records:
             if (message["role"] == "user" and message.get("name") == "range_summary"
                     and message.get("deleted_at") is None):
                 covered.update((message.get("metadata") or {}).get("replaced_message_ids") or [])
-        start, turn = None, []
-        last = offset - 1 if end is None else end
-        for index in range(offset, last + 1):
+        segments, turn = [], []
+        for index in range(offset, len(ctx.messages)):
             message = ctx.messages[index]
-            if message["role"] == "user" and message.get("name") == "range_summary" and not turn:
-                # Dated by the start of what it covers, not by when it was written.
-                stamp = cls._created_at(
-                    {"created_at": (message.get("metadata") or {}).get("since")
-                     or message.get("created_at")})
-                if stamp is not None and stamp >= since:
-                    start = index
-                    break
+            if (message["role"] == "user" and message.get("name") == "range_summary"
+                    and message.get("deleted_at") is None and not turn):
+                segments.append({
+                    "start": index, "end": index, "first_id": message["id"],
+                    "last_id": message["id"], "completed": True, "range_summary": True,
+                    # Dated by the start of what it covers, not by when it was written.
+                    "time": cls._created_at(
+                        {"created_at": (message.get("metadata") or {}).get("since")
+                         or message.get("created_at")}),
+                })
                 continue
             if message["role"] != "mark":
                 turn.append(index)
             if not (message["role"] == "mark" and message.get("name") == "turn_end"
                     and message.get("deleted_at") is None):
                 continue
-            records_of_turn, turn = turn, []
-            if not records_of_turn or any(ctx.messages[i]["id"] in covered for i in records_of_turn):
+            rows, turn = turn, []
+            if not rows or any(ctx.messages[i]["id"] in covered for i in rows):
                 continue
-            # A turn's time is its first record's, deleted or not (turn
-            # compression soft-deletes the originals it replaces).
-            stamp = cls._created_at(ctx.messages[records_of_turn[0]])
-            if stamp is not None and stamp >= since:
-                start = records_of_turn[0]
-                break
-        if start is None:
-            ctx.compression_skip_reason = "no completed turns since the given time"
+            shown = [i for i in rows if ctx.messages[i].get("deleted_at") is None]
+            if not shown:
+                continue
+            segments.append({
+                "start": rows[0], "end": index, "first_id": ctx.messages[shown[0]]["id"],
+                "last_id": ctx.messages[shown[-1]]["id"],
+                "completed": is_compressible_turn_end(message), "range_summary": False,
+                # A turn's time is its first record's, deleted or not (turn
+                # compression soft-deletes the originals it replaces).
+                "time": cls._created_at(ctx.messages[rows[0]]),
+            })
+        return segments
+
+    @classmethod
+    def select_compression_range(cls, ctx, since, until=None):
+        """Pick the records a since-compression replaces, aligned to whole turns.
+
+        Returns (start, end) indexes into ctx.messages: start is the first record
+        of the earliest segment whose time is at or after since; end is the
+        turn_end of the last completed turn, or with until, of the last
+        completed turn that ended before until. Turns in between may have been
+        cancelled or failed. Only the active history (after the whole-history
+        summary, if any) is searched, so that summary always stays. Returns None
+        with ctx.compression_skip_reason set when no completed turn qualifies.
+        """
+        segments = cls.compression_segments(ctx)
+        first = next((k for k, seg in enumerate(segments)
+                      if seg["time"] is not None and seg["time"] >= since), None)
+        last = None
+        for k, seg in enumerate(segments):
+            if until is not None:
+                ended = cls._created_at(ctx.messages[seg["end"]])
+                if ended is None or ended >= until:
+                    break
+            if seg["completed"] and not seg["range_summary"]:
+                last = k
+        if first is None or last is None or last < first:
+            ctx.compression_skip_reason = (
+                "no completed turns between the given times" if until is not None
+                else "no completed turns since the given time")
             return None
-        return start, end
+        return segments[first]["start"], segments[last]["end"]
+
+    @classmethod
+    def select_compression_span(cls, ctx, first_id, last_id):
+        """(start, end) indexes for compressing exactly first_id..last_id.
+
+        The span must be whole segments (see compression_segments): first_id
+        the first visible row of one, last_id the last visible row of one (a
+        turn's turn_end mark comes right after its last row). Turns inside may
+        have been cancelled or failed, but the last one must have completed.
+        Anything else returns None with ctx.compression_skip_reason; the span
+        is never widened.
+        """
+        _, records = ctx.active_history()
+        offset = len(ctx.messages) - len(records)
+        ids = {m["id"]: i for i, m in enumerate(ctx.messages)}
+        if first_id not in ids or last_id not in ids:
+            ctx.compression_skip_reason = "the selected messages are not in this session's history"
+            return None
+        if ids[first_id] < offset or ids[last_id] < offset:
+            ctx.compression_skip_reason = (
+                "the selection reaches into history a whole-history summary already replaced")
+            return None
+        if ids[first_id] > ids[last_id]:
+            first_id, last_id = last_id, first_id
+        segments = cls.compression_segments(ctx)
+        first = next((k for k, seg in enumerate(segments) if seg["first_id"] == first_id), None)
+        last = next((k for k, seg in enumerate(segments) if seg["last_id"] == last_id), None)
+        if first is None or last is None or last < first:
+            ctx.compression_skip_reason = (
+                "the selection must start at the first message of a turn and end at "
+                "the last message of a turn (whole turns only)")
+            return None
+        if not segments[last]["completed"]:
+            stamp = segments[last]["time"]
+            ctx.compression_skip_reason = (
+                "the last selected turn did not complete normally (failed, cancelled or "
+                "still running)" + (f"; it started at {stamp.isoformat()}" if stamp else ""))
+            return None
+        return segments[first]["start"], segments[last]["end"]
 
     @classmethod
     async def compress_range(cls, store, ctx, model, start, end, *, count_tokens=None,
@@ -791,11 +882,13 @@ class BaseAgent:
         """Replace ctx.messages[start:end + 1] (whole turns) with one range_summary row.
 
         Works like compress_turn: the summarizer sees the earlier history, a
-        marker user message, then the range. The summary (a user message named
-        range_summary) lists every replaced ID, so its single write publishes
-        the replacement; turn_end marks stay so turn counting is unchanged. The
-        originals are soft-deleted afterwards. On failure the history stays and
-        ctx.compression_error explains why.
+        marker user message, then the range; nothing after it. The summary (a
+        user message named range_summary) lists every replaced ID, so its
+        single write publishes the replacement; turn_end marks stay so turn
+        counting is unchanged. When records follow the range, the summary is
+        dated just after its last record (created_at), so it takes the range's
+        place. The originals are soft-deleted afterwards. On failure the
+        history stays and ctx.compression_error explains why.
         """
         try:
             if await maybe_await(store.get_status(ctx.session_id)) == "INTERRUPTED":
@@ -850,6 +943,12 @@ class BaseAgent:
             summary["metadata"].update(
                 num_tokens_before=before, num_tokens_after=after,
                 token_count_is_estimate=count_tokens is None, usage=output.get("usage"))
+            # Records after the range stay after its summary: date the summary
+            # just after the range's last record instead of now.
+            if any(m["role"] != "mark" for m in ctx.messages[end + 1:]):
+                stamp = cls._created_at(ctx.messages[end])
+                if stamp is not None:
+                    summary["created_at"] = (stamp + timedelta(microseconds=1)).isoformat()
             await append_messages(store, ctx, [summary])
             ctx.num_tokens = after
             ctx.compression_applied = True
