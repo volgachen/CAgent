@@ -454,6 +454,56 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(BaseAgent.step_reminder_values(ctx),
                          {"step": 2, "remain_steps_to_limit": 3, "remain_steps_to_max": 3})
 
+    async def test_max_steps_none_does_not_stop_the_turn(self):
+        """MAX_STEPS = None: a tool-calling model runs past 32 steps until a tool stops it."""
+        ran = []
+
+        def stop_after(count):
+            def handler(*, store, ctx, agent_cls):
+                ran.append(ctx.step_index)
+                if len(ran) >= count:
+                    ctx.stop("completed")
+                return "ok"
+            return handler
+
+        class Unbounded(CoffeeAgent):
+            MAX_STEPS = None
+
+            @classmethod
+            def get_tools(cls, ctx):
+                return {"menu": Tool(stop_after(60), "查询菜单")}
+
+        ctx = await Unbounded.run_turn("hello", session_id="s", store=self.store, pipeline=[],
+                                       model=scripted(*[{"tool_calls": [call(f"s{n}")]}
+                                                        for n in range(1, 61)]))
+        self.assertEqual(ctx.stop_reason, "completed")
+        self.assertEqual(ctx.step_index, 60)
+        self.assertEqual(ran, list(range(1, 61)))
+        # Well past the default limit of 32, and the loop stopped on the tool's
+        # ctx.stop, not on a step count.
+        self.assertEqual(self.store.get_status("s"), "IDLE")
+
+    async def test_max_steps_none_makes_step_reminders_unlimited(self):
+        ctx = Context("s", max_steps=None)
+        ctx.step_index = 5
+        self.assertEqual(BaseAgent.step_reminder_values(ctx),
+                         {"step": 5, "remain_steps_to_limit": "unlimited",
+                          "remain_steps_to_max": "unlimited"})
+        # TOOL_LIMIT_AT still bounds the steps that can run tools.
+        class Limited(BaseAgent):
+            TOOL_LIMIT_AT = 8
+
+        self.assertEqual(Limited.step_reminder_values(ctx),
+                         {"step": 5, "remain_steps_to_limit": 2, "remain_steps_to_max": "unlimited"})
+
+    async def test_max_steps_is_validated(self):
+        for bad in (0, -1, True, "8", 1.5):
+            class Bad(CoffeeAgent):
+                MAX_STEPS = bad
+            with self.assertRaisesRegex(ValueError, "max_steps"):
+                await Bad.run_turn("hello", session_id="s", store=self.store,
+                                   pipeline=[], model=scripted())
+
     async def test_reused_call_id_is_rejected_before_tool_execution(self):
         await self.run_agent(scripted({"tool_calls": [call()]}, {"content": "done"}))
         with self.assertRaisesRegex(ValueError, "reused"):

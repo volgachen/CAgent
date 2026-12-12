@@ -47,7 +47,7 @@ class Context:
     # "release to IDLE as usual".
     restore_status: str | None = None
     step_index: int = 0
-    max_steps: int = 8
+    max_steps: int | None = 8
     stop_flag: bool = False
     stop_reason: str | None = None
     # Why the turn failed, set when stop_reason becomes "failed":

@@ -208,10 +208,10 @@ class BaseAgent:
                             ("compression_token_threshold", compression_token_threshold),
                             ("compression_turn_threshold", compression_turn_threshold),
                             ("turn_compression_tool_call_threshold", turn_tool_call_threshold)):
-            if value is None and name != "max_steps":
+            if value is None:
                 continue
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"{name} must be a positive integer (or None for a threshold)")
+                raise ValueError(f"{name} must be a positive integer or None")
         if not isinstance(agent_name, str) or not agent_name.strip():
             raise ValueError("NAME must be a non-empty string")
         if not isinstance(force_compression, bool):
@@ -371,10 +371,19 @@ class BaseAgent:
         {remain_steps_to_limit} steps left before TOOL_LIMIT_AT stops tools
                                 (MAX_STEPS when TOOL_LIMIT_AT is not set)
         {remain_steps_to_max}   steps left before MAX_STEPS ends the turn
+        With MAX_STEPS = None the turn has no step limit, so both "remaining"
+        values are the string "unlimited" (unless TOOL_LIMIT_AT is set, which
+        still bounds the steps that can run tools).
         """
-        to_max = max(ctx.max_steps - ctx.step_index - 1, 0)
+        if ctx.max_steps is None:
+            to_max = "unlimited"
+        else:
+            to_max = max(ctx.max_steps - ctx.step_index - 1, 0)
         limit = cls.TOOL_LIMIT_AT
-        to_limit = max(limit - ctx.step_index - 1, 0) if limit is not None else to_max
+        if limit is not None:
+            to_limit = max(limit - ctx.step_index - 1, 0)
+        else:
+            to_limit = to_max
         return {"step": ctx.step_index, "remain_steps_to_limit": to_limit, "remain_steps_to_max": to_max}
 
     @classmethod
@@ -403,7 +412,7 @@ class BaseAgent:
         if await maybe_await(store.get_status(ctx.session_id)) == "INTERRUPTED":
             ctx.stop("interrupted")
             return False
-        if ctx.step_index >= ctx.max_steps:
+        if ctx.max_steps is not None and ctx.step_index >= ctx.max_steps:
             ctx.stop("step_limit")
             return False
         return True

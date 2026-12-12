@@ -137,7 +137,7 @@ class Assistant(BaseAgent):
 
 ### 步数提醒
 
-`MAX_STEPS` 限制一轮内调用模型的次数（`ctx.step_index`），到达后以 `step_limit` 停止。`STEP_REMINDER_AT = N` 在本轮已调用模型 N 次之后，把 `STEP_REMINDER`（默认“你已经工作足够久了，该休息了。”）追加到该步**最后一个**工具结果的末尾（空一行），之后每一步都追加，模型下一次请求即可看到；不调用工具的步骤不追加。默认 `None`，即不提醒。提醒随工具结果一起入库，后续轮次的历史里也保留。`STEP_REMINDER` 可以带占位符：`{remain_steps_to_limit}` 是到 `TOOL_LIMIT_AT` 之前还能用工具的步数（模型在下一步读到提醒，所以按“这一步之后还剩几步”计，最小为 0；未设 `TOOL_LIMIT_AT` 时按 `MAX_STEPS` 算），`{remain_steps_to_max}` 是到 `MAX_STEPS` 结束前还剩的步数，`{step}` 是本轮已调用模型的次数；其他花括号原样保留。更复杂的文字可以重写 `step_reminder_values(ctx)` 或 `remind_step(ctx, result)`。
+`MAX_STEPS` 限制一轮内调用模型的次数（`ctx.step_index`），到达后以 `step_limit` 停止；设为 `None` 则一轮不限步数，只靠工具里的 `ctx.stop(...)`、打断或失败结束，此时 `STEP_REMINDER` 的 `{remain_steps_to_max}` 与 `{remain_steps_to_limit}`（未设 `TOOL_LIMIT_AT` 时）替换为文字 `unlimited`。`STEP_REMINDER_AT = N` 在本轮已调用模型 N 次之后，把 `STEP_REMINDER`（默认“你已经工作足够久了，该休息了。”）追加到该步**最后一个**工具结果的末尾（空一行），之后每一步都追加，模型下一次请求即可看到；不调用工具的步骤不追加。默认 `None`，即不提醒。提醒随工具结果一起入库，后续轮次的历史里也保留。`STEP_REMINDER` 可以带占位符：`{remain_steps_to_limit}` 是到 `TOOL_LIMIT_AT` 之前还能用工具的步数（模型在下一步读到提醒，所以按“这一步之后还剩几步”计，最小为 0；未设 `TOOL_LIMIT_AT` 时按 `MAX_STEPS` 算），`{remain_steps_to_max}` 是到 `MAX_STEPS` 结束前还剩的步数，`{step}` 是本轮已调用模型的次数；其他花括号原样保留。更复杂的文字可以重写 `step_reminder_values(ctx)` 或 `remind_step(ctx, result)`。
 
 ~~~python
 class Nalo(BaseAgent):
