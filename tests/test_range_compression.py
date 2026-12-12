@@ -447,6 +447,48 @@ class RangeCompressionContract:
         self.assertIn("mid reply", [m["content"] for m in self.store.list_messages("s")])
 
 
+    # ---- a session left FAILED by its last turn -------------------------------
+
+    async def test_failed_session_can_be_compressed(self):
+        await self.three_turns()
+        self.store.set_status("s", "FAILED")
+        ctx = await self.compress(T0 + timedelta(hours=5))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_skip_reason)
+        # The summary replaced the range, so the failure is stale now.
+        self.assertEqual(self.store.get_status("s"), "IDLE")
+
+    async def test_failed_session_stays_failed_when_nothing_is_compressed(self):
+        await self.cancelled_turn("stopped", 1)
+        self.store.set_status("s", "FAILED")
+        ctx = await self.compress(None)
+        self.assertFalse(ctx.compression_applied)
+        # Nothing changed, so the failure the user was told about still stands.
+        self.assertEqual(self.store.get_status("s"), "FAILED")
+        self.assertTrue(ctx.compression_skip_reason)
+
+    async def test_failed_session_stays_failed_when_compression_fails(self):
+        await self.three_turns()
+        self.store.set_status("s", "FAILED")
+        ctx = await self.compress(T0 + timedelta(hours=5), model=scripted({"content": LONG * 20}))
+        self.assertFalse(ctx.compression_applied)
+        self.assertIn("did not reduce", ctx.compression_error)
+        self.assertEqual(self.store.get_status("s"), "FAILED")
+        self.assertIn("mid reply", self.contents(ctx))
+
+    async def test_running_session_is_refused(self):
+        await self.three_turns()
+        self.store.set_status("s", "RUNNING")
+        with self.assertRaisesRegex(ValueError, "idle session"):
+            await self.compress(T0 + timedelta(hours=5))
+        self.assertEqual(self.store.get_status("s"), "RUNNING")
+
+    async def test_skipped_compression_on_an_idle_session_stays_idle(self):
+        await self.cancelled_turn("stopped", 1)
+        ctx = await self.compress(None)
+        self.assertFalse(ctx.compression_applied)
+        self.assertEqual(self.store.get_status("s"), "IDLE")
+
+
 class MemoryRangeCompressionTests(RangeCompressionContract, unittest.IsolatedAsyncioTestCase):
     def make_store(self):
         return MemoryStore()

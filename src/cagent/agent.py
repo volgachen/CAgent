@@ -349,6 +349,11 @@ class BaseAgent:
             ctx.turn_start_mark = None
         status = "FAILED" if ctx.stop_reason == "failed" else (
             "INTERRUPTED" if ctx.stop_reason in ("interrupted", "cancelled") else "IDLE")
+        # External compression that changed nothing (skipped, cancelled, failed)
+        # hands the session back in the state it found it: releasing it to IDLE
+        # would erase the FAILED of the turn the user may still need to see.
+        if ctx.restore_status is not None and not ctx.compression_applied:
+            status = ctx.restore_status
         await maybe_await(store.set_status(ctx.session_id, status))
 
     @classmethod
@@ -689,11 +694,19 @@ class BaseAgent:
             raise ValueError("instruction must be a non-empty string or None")
         system_prompt = cls.resolve_system_prompt(system_prompt)
         session = await maybe_await(store.get_session(session_id))
-        if session["deleted_at"] is not None or session["status"] != "IDLE":
-            raise ValueError("External compression requires an idle, live session")
+        # A turn this session's queue is still running would interleave with
+        # this compression, so refuse it. IDLE is the normal case; FAILED means
+        # the last turn errored and its records are complete, so compressing
+        # them is safe (the status is put back if nothing gets compressed).
+        if session["deleted_at"] is not None or session["status"] not in ("IDLE", "FAILED"):
+            raise ValueError("External compression requires an idle session")
         ctx = Context(session_id, force_compression=True,
                       token_count_is_estimate=count_tokens is None, system_prompt=system_prompt,
                       tool_image_limit=cls.resolve_tool_image_limit())
+        # Compressing does not fix whatever failed the last turn, so if this
+        # compression skips or fails the session goes back to FAILED rather than
+        # reporting IDLE (see post_run_turn).
+        ctx.restore_status = session["status"] if session["status"] != "IDLE" else None
         ctx.add_messages(await maybe_await(store.list_messages(session_id, include_deleted=True)))
         selected = None
         if span is not None:

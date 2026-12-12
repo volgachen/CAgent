@@ -40,6 +40,12 @@ class Context:
     # summary was saved, and why a requested range was not compressed.
     compression_kind: str | None = None
     compression_skip_reason: str | None = None
+    # External compression on a session that was not IDLE when it started
+    # (a failed turn leaves the session FAILED). Set to the status found on
+    # entry; when the compression then skips or fails, post_run_turn writes it
+    # back instead of IDLE, so a failed turn stays visibly failed. None means
+    # "release to IDLE as usual".
+    restore_status: str | None = None
     step_index: int = 0
     max_steps: int = 8
     stop_flag: bool = False
