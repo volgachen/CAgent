@@ -797,16 +797,20 @@ class BaseAgent:
         segments, turn = [], []
         for index in range(offset, len(ctx.messages)):
             message = ctx.messages[index]
-            if (message["role"] == "user" and message.get("name") == "range_summary"
-                    and message.get("deleted_at") is None and not turn):
-                segments.append({
-                    "start": index, "end": index, "first_id": message["id"],
-                    "last_id": message["id"], "completed": True, "range_summary": True,
-                    # Dated by the start of what it covers, not by when it was written.
-                    "time": cls._created_at(
-                        {"created_at": (message.get("metadata") or {}).get("since")
-                         or message.get("created_at")}),
-                })
+            # A range_summary is always its own segment, never part of a turn.
+            # A soft-deleted one (an edited copy's predecessor, same
+            # created_at) must not be collected into `turn` either: it would
+            # keep the live summary right after it out of this branch.
+            if message["role"] == "user" and message.get("name") == "range_summary":
+                if message.get("deleted_at") is None and not turn:
+                    segments.append({
+                        "start": index, "end": index, "first_id": message["id"],
+                        "last_id": message["id"], "completed": True, "range_summary": True,
+                        # Dated by the start of what it covers, not by when it was written.
+                        "time": cls._created_at(
+                            {"created_at": (message.get("metadata") or {}).get("since")
+                             or message.get("created_at")}),
+                    })
                 continue
             if message["role"] != "mark":
                 turn.append(index)
@@ -840,18 +844,31 @@ class BaseAgent:
         cancelled or failed. Only the active history (after the whole-history
         summary, if any) is searched, so that summary always stays. Returns None
         with ctx.compression_skip_reason set when no completed turn qualifies.
+
+        A range summary counts as an end only when the window holds no
+        completed turn: a session that only receives summaries (a dispatching
+        host) could not otherwise merge them. Where a turn is available the
+        turn is preferred, so daily summaries are not folded into the next
+        day's compression while their day still has a turn of its own.
         """
         segments = cls.compression_segments(ctx)
         first = next((k for k, seg in enumerate(segments)
                       if seg["time"] is not None and seg["time"] >= since), None)
-        last = None
+        last_turn = last_any = None
         for k, seg in enumerate(segments):
+            # A segment before the window must not become the end, or the
+            # `last < first` check below would refuse an otherwise valid range.
+            if first is not None and k < first:
+                continue
             if until is not None:
                 ended = cls._created_at(ctx.messages[seg["end"]])
                 if ended is None or ended >= until:
                     break
-            if seg["completed"] and not seg["range_summary"]:
-                last = k
+            if seg["completed"]:
+                last_any = k
+                if not seg["range_summary"]:
+                    last_turn = k
+        last = last_turn if last_turn is not None else last_any
         if first is None or last is None or last < first:
             ctx.compression_skip_reason = (
                 "no completed turns between the given times" if until is not None

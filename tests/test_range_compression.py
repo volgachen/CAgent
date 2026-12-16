@@ -574,6 +574,139 @@ class RangeCompressionContract:
         self.assertFalse(ctx.compression_applied)
         self.assertEqual(self.store.get_status("s"), "IDLE")
 
+    # ---- a window that holds only range summaries (a dispatching host) ----
+
+    async def summaries_only(self):
+        """One live turn, then three days each summarised into a range summary
+        (originals soft-deleted, as a host store does when the summary is
+        saved). After hour 0 the session has no turn of its own."""
+        host = self.host_store()
+        await self.turn("old " + LONG, 0, "old reply")
+        for n, hours in enumerate((10, 20, 30), start=1):
+            await self.turn(f"day{n} " + LONG, hours, f"day{n} reply")
+            await self.at(hours + 1, BaseAgent.compress_session(
+                session_id="s", store=host, count_tokens=counter,
+                model=scripted({"content": f"Day {n}"}), since=T0 + timedelta(hours=hours - 1)))
+        return host
+
+    def summary_rows(self):
+        return [m for m in self.store.list_messages("s") if m.get("name") == "range_summary"]
+
+    def live_contents(self):
+        """Live non-mark contents in stored order (what the next turn sees)."""
+        return [m["content"] for m in self.store.list_messages("s") if m["role"] != "mark"]
+
+    async def test_since_until_over_summaries_only_ends_on_a_summary(self):
+        await self.summaries_only()
+        before = {m["content"]: m for m in self.summary_rows()}
+        self.assertEqual(list(before), ["Day 1", "Day 2", "Day 3"])
+        ctx = await self.compress(T0 + timedelta(hours=12), hours=40,
+                                  until=T0 + timedelta(hours=25),
+                                  model=scripted({"content": "Week"}))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_error or ctx.compression_skip_reason)
+        # Day 1's summary is dated by what it covers (hour 10), before since, so
+        # it stays; Day 2 is inside the window and is what gets replaced.
+        rows = {m["content"]: m for m in self.summary_rows()}
+        self.assertEqual(rows["Week"]["metadata"]["replaced_message_ids"], [before["Day 2"]["id"]])
+        # The new summary takes Day 2's place: right after it, before Day 3.
+        self.assertLess(before["Day 2"]["created_at"], rows["Week"]["created_at"])
+        self.assertLess(rows["Week"]["created_at"], rows["Day 3"]["created_at"])
+        self.assertEqual(self.live_contents(), ["old " + LONG, "old reply", "Day 1", "Week", "Day 3"])
+
+    async def test_since_without_until_over_summaries_only(self):
+        await self.summaries_only()
+        ctx = await self.compress(T0 + timedelta(hours=12), hours=40,
+                                  model=scripted({"content": "Week"}))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_error or ctx.compression_skip_reason)
+        self.assertEqual(self.live_contents(), ["old " + LONG, "old reply", "Day 1", "Week"])
+
+    async def test_until_equal_to_a_summary_time_excludes_it(self):
+        await self.summaries_only()
+        day2 = next(m for m in self.summary_rows() if m["content"] == "Day 2")
+        until = datetime.fromisoformat(day2["created_at"])
+        ctx = await self.compress(T0 + timedelta(hours=12), hours=40,
+                                  until=until)
+        # Day 2's summary is the only candidate and `until` does not exceed
+        # it; Day 1 is before since. Nothing qualifies.
+        self.assertFalse(ctx.compression_applied)
+        self.assertEqual(ctx.compression_skip_reason, "no completed turns between the given times")
+
+    async def test_window_with_a_turn_still_ends_on_the_turn(self):
+        # Day 1 summarised, Day 2 still a live turn, Day 2's summary not
+        # written yet: the turn is preferred over any summary in the window.
+        host = self.host_store()
+        await self.turn("old " + LONG, 0, "old reply")
+        await self.turn("day1 " + LONG, 10, "day1 reply")
+        await self.at(11, BaseAgent.compress_session(
+            session_id="s", store=host, count_tokens=counter,
+            model=scripted({"content": "Day 1"}), since=T0 + timedelta(hours=9)))
+        await self.turn("day2 " + LONG, 20, "day2 reply")
+        await self.turn("day3 " + LONG, 30, "day3 reply")
+        # A summary inside the window (Day 3's), with live turns around it.
+        await self.at(31, BaseAgent.compress_session(
+            session_id="s", store=host, count_tokens=counter,
+            model=scripted({"content": "Day 3"}), since=T0 + timedelta(hours=29)))
+        ctx = await self.compress(T0 + timedelta(hours=12), hours=40)
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_error or ctx.compression_skip_reason)
+        merged = next(m for m in self.summary_rows() if m["content"] == "Range summary")
+        day3 = next(m for m in self.summary_rows() if m["content"] == "Day 3")
+        # Ends on the live day2 turn: day2's rows are replaced, Day 3's
+        # summary (later in the window) is not reached by the fallback.
+        replaced = merged["metadata"]["replaced_message_ids"]
+        replaced_contents = [m["content"] for m in self.store.list_messages("s", include_deleted=True)
+                             if m["id"] in replaced]
+        self.assertIn("day2 reply", replaced_contents)
+        self.assertNotIn(day3["id"], replaced)
+        self.assertEqual(self.live_contents(),
+                         ["old " + LONG, "old reply", "Day 1", "Range summary", "Day 3"])
+
+    async def test_turn_before_the_window_does_not_block_the_range(self):
+        # Regression: a completed turn before `since` was once remembered as
+        # the end candidate and then failed `last < first`, refusing a range
+        # that lay entirely after it.
+        await self.three_turns()
+        # since just after "mid" began; until after "new": both turns are in.
+        ctx = await self.compress(T0 + timedelta(hours=10, seconds=1), hours=25,
+                                  until=T0 + timedelta(hours=21))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_error or ctx.compression_skip_reason)
+        # Only "new" is inside the window; "mid" began before since and stays.
+        self.assertEqual(self.live_contents(), ["old " + LONG, "old reply", "mid " + LONG, "mid reply",
+                                               "Range summary"])
+
+    async def test_deleted_summary_does_not_hide_the_live_one(self):
+        # An edited summary leaves its soft-deleted predecessor at the same
+        # created_at; sorted first by id, it once kept the live copy from
+        # being recognised as a summary segment.
+        await self.three_turns()
+        host = self.host_store()
+        ctx = await self.compress(T0 + timedelta(hours=5), hours=25, store=host,
+                                  model=scripted({"content": "First range"}))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_error)
+        first = next(m for m in self.store.list_messages("s") if m.get("name") == "range_summary")
+        # The edited copy sorts BEFORE the original: give it the smaller id.
+        edited = dict(first, id="0-edited-" + first["id"], content="First range (edited)",
+                      deleted_at=None, metadata=dict(first["metadata"]))
+        self.store.save_messages("s", [edited])
+        self.store.delete_message("s", first["id"])
+        self.set_metadata(first["id"], "edited_to", edited["id"])
+        # Both rows now share created_at; the deleted original must not
+        # stop the live edited copy from being a summary segment, nor make
+        # the following turn part of a segment that starts at the summary.
+        await self.turn("next " + LONG, 30, "next reply")
+        ctx = Context("s")
+        ctx.add_messages(self.store.list_messages("s", include_deleted=True))
+        segments = BaseAgent.compression_segments(ctx)
+        summaries = [seg for seg in segments if seg["range_summary"]]
+        self.assertEqual([seg["first_id"] for seg in summaries], [edited["id"]])
+        turn_segments = [seg for seg in segments if not seg["range_summary"]]
+        self.assertEqual(turn_segments[-1]["first_id"],
+                         next(m["id"] for m in self.store.list_messages("s") if m["content"] == "next " + LONG))
+        self.assertEqual(turn_segments[-1]["time"], T0 + timedelta(hours=30))
+        # And since+until can end on the live summary.
+        picked = BaseAgent.select_compression_range(ctx, T0 + timedelta(hours=5),
+                                                    T0 + timedelta(hours=31))
+        self.assertIsNotNone(picked, ctx.compression_skip_reason)
+
 
 class MemoryRangeCompressionTests(RangeCompressionContract, unittest.IsolatedAsyncioTestCase):
     def make_store(self):
