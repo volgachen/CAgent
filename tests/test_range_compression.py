@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from cagent import BaseAgent, Context, Tool
+from cagent.storage import maybe_await
 from cagent.stores import MemoryStore, SQLiteStore
 
 
@@ -69,10 +70,43 @@ class RangeCompressionContract:
         await self.turn("mid " + LONG, 10, "mid reply")
         await self.turn("new " + LONG, 20, "new reply")
 
-    async def compress(self, since, model=None, hours=25, **kwargs):
+    async def compress(self, since, model=None, hours=25, store=None, **kwargs):
         return await self.at(hours, BaseAgent.compress_session(
-            session_id="s", store=self.store, count_tokens=counter,
+            session_id="s", store=store or self.store, count_tokens=counter,
             model=model or scripted({"content": "Range summary"}), since=since, **kwargs))
+
+    def set_metadata(self, message_id, key, value):
+        raise NotImplementedError
+
+    def host_store(self):
+        """The store as a host that tags rows a summary replaced with
+        metadata.compressed_by = the summary id, the way Augentia's store does
+        when the summary is saved."""
+        contract = self
+
+        class HostStore:
+            def __getattr__(self, name):
+                return getattr(contract.store, name)
+
+            async def save_messages(self, session_id, messages):
+                saved = await maybe_await(contract.store.save_messages(session_id, messages))
+                for summary in saved:
+                    if summary.get("name") in ("turn_summary", "range_summary"):
+                        for replaced in summary["metadata"]["replaced_message_ids"]:
+                            contract.set_metadata(replaced, "compressed_by", summary["id"])
+                return saved
+
+        return HostStore()
+
+    def edit_summary(self, summary, content):
+        """Edit a summary the way a host does: a new row at the same time, the
+        old one soft-deleted with metadata.edited_to = the new id."""
+        edited = dict(summary, id=f"edit_{summary['id']}", content=content,
+                      deleted_at=None, metadata=dict(summary["metadata"]))
+        self.store.save_messages("s", [edited])
+        self.store.delete_message("s", summary["id"])
+        self.set_metadata(summary["id"], "edited_to", edited["id"])
+        return edited
 
     def contents(self, ctx):
         return [m["content"] for m in ctx.model_messages() if m["role"] != "system"]
@@ -238,6 +272,58 @@ class RangeCompressionContract:
         # The merged summary covers from the first range's start (hour 10).
         self.assertEqual(datetime.fromisoformat(merged["metadata"]["since"]),
                          T0 + timedelta(hours=10))
+
+    async def test_edited_range_summary_reaching_the_end_is_folded_into_the_next_one(self):
+        # The range runs to the end of the history, so nothing follows the
+        # summary: it must still be dated after what it covers, or a turn added
+        # later would sort before it and the next compression would miss it.
+        await self.three_turns()
+        host = self.host_store()
+        ctx = await self.compress(T0 + timedelta(hours=5), hours=40, store=host,
+                                  model=scripted({"content": "First range"}))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_error)
+        first = next(m for m in self.store.list_messages("s") if m.get("name") == "range_summary")
+        # Dated 1µs after the range's last record (the new turn's turn_end), not
+        # "now" (hour 40): nothing follows the range, it still takes its place.
+        last_end = max(datetime.fromisoformat(m["created_at"])
+                       for m in self.store.list_messages("s") if m.get("name") == "turn_end")
+        self.assertEqual(datetime.fromisoformat(first["created_at"]),
+                         last_end + timedelta(microseconds=1))
+        edited = self.edit_summary(first, "First range (edited)")
+
+        # A later turn sorts after the summary only if the summary kept its time.
+        await self.turn("next " + LONG, 30, "next reply")
+        # since reaches the edited summary, so the next compression folds it and
+        # the newer turn into one summary.
+        ctx = await self.compress(T0 + timedelta(hours=5), hours=35, store=host,
+                                  model=scripted({"content": "Merged"}))
+        self.assertEqual(ctx.compression_kind, "range", ctx.compression_error)
+        merged = next(m for m in self.store.list_messages("s") if m["content"] == "Merged")
+        replaced = merged["metadata"]["replaced_message_ids"]
+        # The edited copy is live: the merge replaced it, not the stale original.
+        self.assertIn(edited["id"], replaced)
+        self.assertNotIn(first["id"], replaced)
+        # The edited copy was soft-deleted by the summary that replaced it.
+        rows = {m["id"]: m for m in self.store.list_messages("s", include_deleted=True)}
+        self.assertIsNotNone(rows[edited["id"]]["deleted_at"])
+        self.assertEqual(rows[edited["id"]]["metadata"]["compressed_by"], merged["id"])
+        # The edit chain still leads from the pre-edit row to the edited copy,
+        # and nothing but the edit retired the pre-edit row.
+        self.assertEqual(rows[first["id"]]["metadata"]["edited_to"], edited["id"])
+        self.assertIsNotNone(rows[first["id"]]["deleted_at"])
+        self.assertIsNone(rows[first["id"]]["metadata"].get("compressed_by"))
+
+        # The model sees the merged summary once: after the history it kept, and
+        # nothing of the older summaries or turns it replaced.
+        self.assertEqual(self.contents(ctx), ["old " + LONG, "old reply", "Merged"])
+        # A turn after the merge sorts after the summary, where it belongs.
+        await self.turn("last " + LONG, 45, "last reply")
+        fresh = await Quiet.run_turn("later", session_id="s", store=self.store, pipeline=[],
+                                     model=scripted({"content": "fine"}))
+        self.assertEqual(self.contents(fresh), [
+            "old " + LONG, "old reply", "Merged", "last " + LONG, "last reply", "later", "fine"])
+        self.assertEqual([m["content"] for m in self.store.list_messages("s")
+                          if m.get("name") == "range_summary"], ["Merged"])
 
     async def step_limited_turn(self, text, hours):
         """A turn cut off by MAX_STEPS right after a tool call and its result."""
@@ -496,6 +582,10 @@ class MemoryRangeCompressionTests(RangeCompressionContract, unittest.IsolatedAsy
     def set_time(self, message_id, stamp):
         self.store._messages[message_id]["created_at"] = stamp.isoformat(timespec="microseconds")
 
+    def set_metadata(self, message_id, key, value):
+        row = self.store._messages[message_id]
+        row["metadata"] = {**row["metadata"], key: value}
+
 
 class SQLiteRangeCompressionTests(RangeCompressionContract, unittest.IsolatedAsyncioTestCase):
     def make_store(self):
@@ -508,6 +598,14 @@ class SQLiteRangeCompressionTests(RangeCompressionContract, unittest.IsolatedAsy
         with self.store._connection:
             self.store._connection.execute("UPDATE messages SET created_at=? WHERE id=?",
                                           (stamp.isoformat(timespec="microseconds"), message_id))
+
+    def set_metadata(self, message_id, key, value):
+        with self.store._connection:
+            row = self.store._connection.execute(
+                "SELECT metadata FROM messages WHERE id=?", (message_id,)).fetchone()
+            metadata = {**json.loads(row["metadata"]), key: value}
+            self.store._connection.execute("UPDATE messages SET metadata=? WHERE id=?",
+                                          (json.dumps(metadata, ensure_ascii=False), message_id))
 
 
 if __name__ == "__main__":

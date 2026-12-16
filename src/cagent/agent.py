@@ -907,10 +907,10 @@ class BaseAgent:
         marker user message, then the range; nothing after it. The summary (a
         user message named range_summary) lists every replaced ID, so its
         single write publishes the replacement; turn_end marks stay so turn
-        counting is unchanged. When records follow the range, the summary is
-        dated just after its last record (created_at), so it takes the range's
-        place. The originals are soft-deleted afterwards. On failure the
-        history stays and ctx.compression_error explains why.
+        counting is unchanged. The summary is dated just after the range's
+        last record (created_at), so it takes the range's place and rows saved
+        later sort after it. The originals are soft-deleted afterwards. On
+        failure the history stays and ctx.compression_error explains why.
         """
         try:
             if await maybe_await(store.get_status(ctx.session_id)) == "INTERRUPTED":
@@ -965,12 +965,14 @@ class BaseAgent:
             summary["metadata"].update(
                 num_tokens_before=before, num_tokens_after=after,
                 token_count_is_estimate=count_tokens is None, usage=output.get("usage"))
-            # Records after the range stay after its summary: date the summary
-            # just after the range's last record instead of now.
-            if any(m["role"] != "mark" for m in ctx.messages[end + 1:]):
-                stamp = cls._created_at(ctx.messages[end])
-                if stamp is not None:
-                    summary["created_at"] = (stamp + timedelta(microseconds=1)).isoformat()
+            # The summary always takes the range's place: date it just after
+            # the range's last record instead of now, whether or not rows
+            # follow. Rows saved later (a new turn, or an edited copy of this
+            # summary that inherits created_at) then sort after it, so a later
+            # compression that scans in order sees it inside its range.
+            stamp = cls._created_at(ctx.messages[end])
+            if stamp is not None:
+                summary["created_at"] = (stamp + timedelta(microseconds=1)).isoformat()
             await append_messages(store, ctx, [summary])
             ctx.num_tokens = after
             ctx.compression_applied = True
